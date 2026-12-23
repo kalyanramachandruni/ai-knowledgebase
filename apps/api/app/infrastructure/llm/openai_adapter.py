@@ -111,3 +111,14 @@ class OpenAIExtractionAdapter:
             ),
             bool(data.get("relevant", True)),
         )
+
+    EMBEDDING_MODEL = "text-embedding-3-small"
+    _EMBEDDING_DIMENSIONS = 1024
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        response = await self._client.embeddings.create(
+            model=self.EMBEDDING_MODEL,
+            input=texts,
+            dimensions=self._EMBEDDING_DIMENSIONS,
+        )
+        return [item.embedding for item in sorted(response.data, key=lambda x: x.index)]

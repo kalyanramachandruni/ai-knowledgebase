@@ -518,6 +518,7 @@ class BatchCompileStreamRequest(BaseModel):
     bump: VersionBump = VersionBump.MINOR
     force: bool = False  # when True, ignores current draft and starts from last published version
     brief: str | None = None  # optional product description used to filter irrelevant pages during merge
+    similarity_threshold: float | None = None  # 0–1; when set, pages below this cosine similarity are skipped before LLM merge
 
 
 def _sse(event: dict) -> str:
@@ -777,6 +778,7 @@ async def batch_compile_stream(
             status="running",
             started_at=datetime.now(tz.utc),
             created_by=payload.created_by,
+            brief_text=payload.brief or None,
         )
         session.add(compile_session_obj)
         await session.flush()
@@ -828,6 +830,117 @@ async def batch_compile_stream(
         # Remove discarded pages from the work list
         drafts = [(r, p, res) for r, p, res in drafts if p not in discarded_page_ids]
         logger.info("[compile-stream] session created: session_id=%s discarded=%d remaining=%d", compile_session_id, len(discarded_page_ids), len(drafts))
+
+        # Vector pre-filter: skip pages below cosine similarity threshold before LLM merge
+        if payload.similarity_threshold is not None and _kp_id and drafts:
+            threshold = max(0.0, min(1.0, payload.similarity_threshold))
+            import hashlib as _hashlib
+            from sqlalchemy import text as _satext
+            from app.infrastructure.llm.factory import get_embedding_model_name as _get_model_name
+
+            # Load existing KP embedding
+            kp_emb_res = await session.execute(
+                _satext("SELECT embedding::text FROM knowledge_product_embedding WHERE product_id = :pid LIMIT 1"),
+                {"pid": str(_kp_id)},
+            )
+            kp_emb_row = kp_emb_res.scalar_one_or_none()
+
+            # Generate KP embedding inline if not found — use brief + KP name (or just KP name)
+            if kp_emb_row is None:
+                from app.infrastructure.db.models import KnowledgeProductVersionModel as _KPVersionModel
+                _kp_ver = (await session.execute(
+                    sa_select(_KPVersionModel)
+                    .where(_KPVersionModel.product_id == _kp_id)
+                    .order_by(_KPVersionModel.created_at.desc())
+                    .limit(1)
+                )).scalar_one_or_none()
+                _parts = [payload.name]
+                if _kp_ver and _kp_ver.yaml_content:
+                    _summary = (_kp_ver.yaml_content.get("process_overview") or {}).get("summary", "")
+                    if _summary:
+                        _parts.append(_summary)
+                if payload.brief:
+                    _parts.append(payload.brief)
+                _intent_text = "\n".join(_parts)
+                _intent_hash = _hashlib.sha256(_intent_text.encode()).hexdigest()
+                try:
+                    _embs = await llm_port.embed([_intent_text])
+                    _emb_str = "[" + ",".join(f"{float(x):.8g}" for x in _embs[0]) + "]"
+                    _model_name = _get_model_name()
+                    await session.execute(_satext("""
+                        INSERT INTO knowledge_product_embedding (id, product_id, intent_hash, model, embedding, created_at)
+                        VALUES (gen_random_uuid(), CAST(:pid AS uuid), :hash, :model, CAST(:emb AS vector(1024)), now())
+                        ON CONFLICT (product_id) DO UPDATE SET
+                            intent_hash = EXCLUDED.intent_hash,
+                            model       = EXCLUDED.model,
+                            embedding   = EXCLUDED.embedding,
+                            created_at  = now()
+                    """), {"pid": str(_kp_id), "hash": _intent_hash, "model": _model_name, "emb": _emb_str})
+                    await session.flush()
+                    kp_emb_row = _emb_str
+                    logger.info("[compile-stream] generated KP embedding inline for product_id=%s", _kp_id)
+                except Exception as _emb_exc:
+                    logger.warning("[compile-stream] could not generate KP embedding — skipping vector pre-filter: %s", _emb_exc)
+
+            if kp_emb_row is not None:
+                # Compute cosine similarity for each remaining page via a single SQL query
+                remaining_page_ids = [str(p) for _, p, _ in drafts]
+                sim_rows = (await session.execute(
+                    _satext("""
+                        SELECT wpe.page_id::text AS page_id,
+                               1.0 - (wpe.embedding <=> CAST(:kp_emb AS vector(1024))) AS similarity
+                        FROM web_page_embedding wpe
+                        WHERE wpe.page_id::text = ANY(:pids)
+                          AND wpe.embedding IS NOT NULL
+                    """),
+                    {"kp_emb": kp_emb_row, "pids": remaining_page_ids},
+                )).mappings().all()
+                sim_map: dict[str, float] = {r["page_id"]: float(r["similarity"]) for r in sim_rows}
+
+                below_threshold: set[uuid.UUID] = set()
+                no_embedding_ids: list[uuid.UUID] = []
+                for run_id, page_id, _ in drafts:
+                    sim = sim_map.get(str(page_id))
+                    if sim is None:
+                        no_embedding_ids.append(page_id)
+                    elif sim < threshold:
+                        below_threshold.add(page_id)
+                        session.add(CompileSessionEntry(
+                            session_id=compile_session_id,
+                            curation_entry_id=run_id,
+                            page_id=page_id,
+                            page_title=page_titles.get(page_id, ""),
+                            status="not_relevant",
+                            reason=f"vector similarity {sim:.0%} below threshold {threshold:.0%}",
+                            compiled_at=None,
+                        ))
+                        yield _sse({
+                            "type": "page_not_relevant",
+                            "run_id": str(run_id),
+                            "page_id": str(page_id),
+                            "similarity": round(sim, 4),
+                            "threshold": threshold,
+                            "reason": "vector_similarity",
+                        })
+
+                if below_threshold:
+                    await session.flush()
+                    drafts = [(r, p, res) for r, p, res in drafts if p not in below_threshold]
+
+                logger.info(
+                    "[compile-stream] vector pre-filter: threshold=%.2f filtered=%d no_embedding=%d remaining=%d",
+                    threshold, len(below_threshold), len(no_embedding_ids), len(drafts),
+                )
+                yield _sse({
+                    "type": "filter_stats",
+                    "threshold": threshold,
+                    "filtered": len(below_threshold),
+                    "no_embedding": len(no_embedding_ids),
+                    "remaining": len(drafts),
+                })
+            else:
+                logger.info("[compile-stream] vector pre-filter: no KP embedding available — proceeding without filter")
+                yield _sse({"type": "filter_stats", "threshold": threshold, "filtered": 0, "no_embedding": len(drafts), "remaining": len(drafts), "warning": "no_kp_embedding"})
 
         for idx, (run_id, page_id, result) in enumerate(drafts):
             page_num = idx + (2 if new_kp else 1)
@@ -919,6 +1032,13 @@ async def batch_compile_stream(
                 yield _sse({"type": "page_error", "run_id": str(run_id), "page_id": str(page_id), "index": page_num, "total": total_pages, "message": str(exc)})
 
         logger.info("[compile-stream] all pages processed — product_id=%s draft_version=%s", product_id, draft_version_id)
+        async with SessionLocal() as fin_session:
+            fin_obj = await fin_session.get(CompileSession, compile_session_id)
+            if fin_obj:
+                fin_obj.status = "completed"
+                fin_obj.completed_at = datetime.now(tz.utc)
+                fin_session.add(fin_obj)
+                await fin_session.commit()
         yield _sse({"type": "done", "product_id": product_id, "product_key": payload.product_key, "name": payload.name, "semver": draft_semver})
 
     return StreamingResponse(

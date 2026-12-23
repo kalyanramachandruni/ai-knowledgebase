@@ -20,7 +20,11 @@ def get_llm_curation_port() -> LLMCurationPort:
 
         if not settings.anthropic_api_key:
             raise ValueError("ANTHROPIC_API_KEY is not set — check your .env file")
-        return AnthropicExtractionAdapter(api_key=settings.anthropic_api_key, model=settings.anthropic_model)
+        return AnthropicExtractionAdapter(
+            api_key=settings.anthropic_api_key,
+            model=settings.anthropic_model,
+            voyage_api_key=settings.voyage_api_key,
+        )
 
     if settings.llm_provider == "openai":
         from app.infrastructure.llm.openai_adapter import OpenAIExtractionAdapter
@@ -49,6 +53,22 @@ def get_llm_curation_port() -> LLMCurationPort:
             api_key=settings.azure_openai_api_key,
             api_version=settings.azure_openai_api_version,
             deployment=settings.azure_openai_deployment,
+            embedding_deployment=settings.azure_openai_embedding_deployment,
+            openai_api_key=settings.openai_api_key,
         )
 
     raise ValueError(f"Unsupported LLM_PROVIDER: {settings.llm_provider!r}")
+
+
+def get_embedding_model_name() -> str:
+    """Return the embedding model name actually used by the configured provider."""
+    if settings.llm_provider == "anthropic":
+        from app.infrastructure.llm.anthropic_adapter import AnthropicExtractionAdapter
+        return AnthropicExtractionAdapter.EMBEDDING_MODEL
+    if settings.llm_provider == "azure_openai":
+        if settings.azure_openai_embedding_deployment:
+            return settings.azure_openai_embedding_deployment
+        from app.infrastructure.llm.openai_adapter import OpenAIExtractionAdapter
+        return OpenAIExtractionAdapter.EMBEDDING_MODEL
+    from app.infrastructure.llm.openai_adapter import OpenAIExtractionAdapter
+    return OpenAIExtractionAdapter.EMBEDDING_MODEL

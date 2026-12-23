@@ -369,6 +369,7 @@ async def get_compiled_pages(
         result.append({
             "session_id": str(s.id),
             "product_name": s.product_name,
+            "brief_text": s.brief_text,
             "created_at": s.created_at.isoformat() if s.created_at else None,
             "pages": [
                 {
@@ -383,6 +384,70 @@ async def get_compiled_pages(
             ],
         })
     return result
+
+
+async def _build_session_detail(session, s: CompileSession) -> dict:
+    """Build a full compile session detail dict with page entries joined to web_page/web_source."""
+    from sqlalchemy import select as sa_select
+    from app.infrastructure.db.models import WebPage as WebPageModel, WebSource as WebSourceModel
+
+    rows = (await session.execute(
+        sa_select(CompileSessionEntry, WebPageModel.url, WebSourceModel.name.label("source_name"))
+        .outerjoin(WebPageModel, WebPageModel.id == CompileSessionEntry.page_id)
+        .outerjoin(WebSourceModel, WebSourceModel.id == WebPageModel.source_id)
+        .where(CompileSessionEntry.session_id == s.id)
+        .order_by(CompileSessionEntry.compiled_at.desc().nulls_last(), CompileSessionEntry.created_at)
+    )).all()
+
+    pages = [
+        {
+            "page_id": str(e.page_id) if e.page_id else None,
+            "title": e.page_title,
+            "url": url,
+            "source_name": source_name,
+            "status": e.status,
+            "reason": e.reason,
+            "compiled_at": e.compiled_at.isoformat() if e.compiled_at else None,
+        }
+        for e, url, source_name in rows
+    ]
+    totals = {
+        "compiled": sum(1 for p in pages if p["status"] == "compiled"),
+        "not_relevant": sum(1 for p in pages if p["status"] == "not_relevant"),
+        "discarded": sum(1 for p in pages if p["status"] == "discarded"),
+        "failed": sum(1 for p in pages if p["status"] == "failed"),
+    }
+    return {
+        "session_id": str(s.id),
+        "status": s.status,
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+        "completed_at": s.completed_at.isoformat() if s.completed_at else None,
+        "brief_text": s.brief_text,
+        "totals": totals,
+        "pages": pages,
+    }
+
+
+@router.get("/{product_id}/latest-compile-session")
+async def get_latest_compile_session(
+    product_id: uuid.UUID,
+    session: SessionDep,
+    _current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict | None:
+    """Return the most recent compile session for a product, with all entries, totals, and brief."""
+    from sqlalchemy import select as sa_select
+
+    s = (await session.execute(
+        sa_select(CompileSession)
+        .where(CompileSession.knowledge_product_id == product_id)
+        .order_by(CompileSession.created_at.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+
+    if not s:
+        return None
+
+    return await _build_session_detail(session, s)
 
 
 @router.put("/{product_id}", response_model=KnowledgeProductResponse)

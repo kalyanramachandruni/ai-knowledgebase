@@ -32,7 +32,7 @@ from app.infrastructure.db.models import (
     WebSourceHistory as WebSourceHistoryModel,
 )
 from app.infrastructure.db.session import SessionLocal
-from app.infrastructure.llm.factory import get_llm_curation_port
+from app.infrastructure.llm.factory import get_embedding_model_name, get_llm_curation_port
 
 logger = logging.getLogger(__name__)
 
@@ -193,15 +193,131 @@ async def _process_one_compile_entry() -> None:
             await session.commit()
 
 
+async def _embedding_worker() -> None:
+    """Background worker: embeds web page content every 10 s, batch of 20."""
+    llm_port = get_llm_curation_port()
+    _table_missing_warned = False
+
+    while True:
+        await asyncio.sleep(10)
+        try:
+            await _process_embedding_batch(llm_port)
+            _table_missing_warned = False
+        except Exception as exc:
+            from sqlalchemy.exc import ProgrammingError
+            is_missing_table = isinstance(exc, ProgrammingError) and "does not exist" in str(exc)
+            if is_missing_table:
+                if not _table_missing_warned:
+                    logger.warning(
+                        "Embedding worker: web_page_embedding table not found — "
+                        "run docs/migrations/20261019_vector_search.sql to enable embeddings"
+                    )
+                    _table_missing_warned = True
+            else:
+                logger.exception("Embedding worker: unhandled error in poll cycle")
+
+
+_EMBEDDING_INPUT_FMT = "chunks2000"
+_CHUNK_CHARS = 2000
+_CHUNK_OVERLAP_CHARS = 200
+
+
+def _chunk_page(title: str | None, plain_text: str) -> list[str]:
+    """Split plain_text into overlapping 2 000-char chunks, title prepended to each."""
+    prefix = f"{title.strip()}\n" if title and title.strip() else ""
+    step = _CHUNK_CHARS - _CHUNK_OVERLAP_CHARS
+    chunks = [plain_text[i : i + _CHUNK_CHARS] for i in range(0, max(len(plain_text), 1), step)]
+    return [f"{prefix}{c}" for c in chunks]
+
+
+async def _process_embedding_batch(llm_port) -> None:  # noqa: ANN001
+    from sqlalchemy import text as sa_text
+
+    from app.infrastructure.db.models import WebPageEmbedding as WebPageEmbeddingModel
+
+    expected_model = f"{get_embedding_model_name()}:{_EMBEDDING_INPUT_FMT}"
+
+    async with SessionLocal() as session:
+        # Re-embed pages with no embedding, stale content_hash, or old model format
+        rows = (await session.execute(
+            select(WebPageModel.id, WebPageModel.title, WebPageModel.plain_text, WebPageModel.content_hash)
+            .outerjoin(WebPageEmbeddingModel, WebPageEmbeddingModel.page_id == WebPageModel.id)
+            .where(
+                WebPageModel.plain_text != "",
+                WebPageModel.is_thin_content.is_(False),
+                (
+                    WebPageEmbeddingModel.id.is_(None)
+                    | (WebPageEmbeddingModel.content_hash != WebPageModel.content_hash)
+                    | (WebPageEmbeddingModel.model != expected_model)
+                ),
+            )
+            .distinct(WebPageModel.id)
+            .order_by(WebPageModel.id, WebPageModel.fetched_at.desc())
+            .limit(20)
+        )).all()
+
+        if not rows:
+            return
+
+        # Build flat list of (row, chunk_index, text) across all pages
+        items: list[tuple] = []
+        for row in rows:
+            for i, text in enumerate(_chunk_page(row.title, row.plain_text)):
+                items.append((row, i, text))
+
+        try:
+            embeddings = await llm_port.embed([t for _, _, t in items])
+        except Exception as _embed_exc:
+            logger.warning("Embedding worker: embed() failed — %s: %s", type(_embed_exc).__name__, _embed_exc)
+            return
+
+        chunk_counts: dict[str, int] = {}
+        for (row, chunk_idx, _), emb in zip(items, embeddings):
+            page_id_str = str(row.id)
+            emb_str = "[" + ",".join(f"{float(x):.8g}" for x in emb) + "]"
+            await session.execute(sa_text("""
+                INSERT INTO web_page_embedding
+                    (id, page_id, chunk_index, content_hash, model, embedding, created_at)
+                VALUES
+                    (gen_random_uuid(), :page_id, :chunk_index, :content_hash, :model,
+                     CAST(:embedding AS vector(1024)), now())
+                ON CONFLICT (page_id, chunk_index) DO UPDATE SET
+                    content_hash = EXCLUDED.content_hash,
+                    model        = EXCLUDED.model,
+                    embedding    = EXCLUDED.embedding,
+                    created_at   = now()
+            """), {
+                "page_id": page_id_str,
+                "chunk_index": chunk_idx,
+                "content_hash": row.content_hash or "",
+                "model": expected_model,
+                "embedding": emb_str,
+            })
+            chunk_counts[page_id_str] = chunk_idx + 1
+
+        # Delete orphaned chunks from pages that now have fewer chunks than before
+        for page_id_str, new_count in chunk_counts.items():
+            await session.execute(sa_text("""
+                DELETE FROM web_page_embedding
+                WHERE page_id = CAST(:page_id AS uuid) AND chunk_index >= :new_count
+            """), {"page_id": page_id_str, "new_count": new_count})
+
+        await session.commit()
+
+    logger.info("Embedding worker: embedded %d pages (%d chunks total)", len(rows), len(items))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await _startup_recovery()
     curation_task = asyncio.create_task(_curation_worker())
     compile_task = asyncio.create_task(_compile_worker())
+    embedding_task = asyncio.create_task(_embedding_worker())
     yield
     curation_task.cancel()
     compile_task.cancel()
-    await asyncio.gather(curation_task, compile_task, return_exceptions=True)
+    embedding_task.cancel()
+    await asyncio.gather(curation_task, compile_task, embedding_task, return_exceptions=True)
 
 
 app = FastAPI(title="Knowledge Product Studio API", version="0.1.0", lifespan=lifespan)

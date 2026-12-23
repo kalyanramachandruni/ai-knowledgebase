@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     azure_openai_api_key: str = ""
     azure_openai_api_version: str = "2025-01-01-preview"
     azure_openai_deployment: str = ""    # deployment name in Azure AI Foundry
+    azure_openai_embedding_deployment: str = ""  # e.g. "text-embedding-3-small" — embedding deployment name
 
     # base_url is the OAuth2 gateway root including /wiki/rest/api, e.g.
     # https://api.atlassian.com/ex/confluence/{cloudId}/wiki/rest/api
@@ -43,6 +44,9 @@ class Settings(BaseSettings):
     jwt_secret: str = "change-me"
 
     otel_exporter_otlp_endpoint: str = ""
+
+    # Voyage AI — used by the Anthropic LLM provider path for text embeddings
+    voyage_api_key: str = ""
 
     # Issues JWTs for any user_id/roles with no credential check. Lets the
     # frontend and local testing authenticate without a real OIDC IdP wired

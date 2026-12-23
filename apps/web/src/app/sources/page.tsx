@@ -1112,6 +1112,7 @@ function WebWikisTab({ isOwner }: { isOwner: boolean }) {
   const [productIndex, setProductIndex] = useState<Record<string, { name: string; owner: string; id: string }>>({});
   const [selectedKpStatus, setSelectedKpStatus] = useState<Record<string, Record<string, "compiled" | "not_relevant" | "none">>>({});
   const [pageKpNames, setPageKpNames] = useState<Record<string, Record<string, string>>>({});
+  const [reviewChangesModal, setReviewChangesModal] = useState<string | null>(null);
   const [showLegend, setShowLegend] = useState(false);
   const [relevanceScores, setRelevanceScores] = useState<Record<string, import("@/lib/types").PageRelevanceScore[]>>({});
   const [fetchingRelevance, setFetchingRelevance] = useState<string | null>(null);
@@ -2238,6 +2239,20 @@ function WebWikisTab({ isOwner }: { isOwner: boolean }) {
                                   </div>
 
                                   <div className="flex items-center gap-2 flex-wrap">
+                                    {(() => {
+                                      const kpStatus = selectedKpStatus[src.id] ?? {};
+                                      const hasKpPages = Object.values(kpStatus).some((s) => s === "compiled");
+                                      const scored = compileScoredApplied[src.id] ?? false;
+                                      return scored && hasKpPages ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => setReviewChangesModal(src.id)}
+                                          className="rounded border border-indigo-300 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                                        >
+                                          Review Changes
+                                        </button>
+                                      ) : null;
+                                    })()}
                                     <button
                                       onClick={() => handleCompile(src.id, srcPages)}
                                       disabled={
@@ -2653,6 +2668,82 @@ function WebWikisTab({ isOwner }: { isOwner: boolean }) {
           })}
         </div>
       )}
+
+      {/* Review KP scope changes modal */}
+      {reviewChangesModal && (() => {
+        const srcId = reviewChangesModal;
+        const kpStatus = selectedKpStatus[srcId] ?? {};
+        const selected = selectedWebPages[srcId] ?? new Set<string>();
+        const srcPages = pages[srcId] ?? [];
+        const pageMap = Object.fromEntries(srcPages.map((p) => [p.id, p]));
+
+        const newly: typeof srcPages = [];
+        const descoped: typeof srcPages = [];
+        const continuing: typeof srcPages = [];
+
+        for (const pageId of selected) {
+          if (kpStatus[pageId] === "compiled") {
+            continuing.push(pageMap[pageId]);
+          } else {
+            newly.push(pageMap[pageId]);
+          }
+        }
+        for (const [pageId, status] of Object.entries(kpStatus)) {
+          if (status === "compiled" && !selected.has(pageId) && pageMap[pageId]) {
+            descoped.push(pageMap[pageId]);
+          }
+        }
+
+        const Section = ({ title, items, color }: { title: string; items: typeof srcPages; color: string }) => (
+          <div>
+            <p className={`text-xs font-semibold mb-1 ${color}`}>{title} ({items.length})</p>
+            {items.length === 0 ? (
+              <p className="text-xs text-gray-400 italic">None</p>
+            ) : (
+              <ul className="space-y-0.5">
+                {items.filter(Boolean).map((pg) => (
+                  <li key={pg.id} className="text-xs text-gray-700 truncate" title={pg.url}>
+                    <span className="font-medium">{pg.title || pg.url}</span>
+                    <span className="text-gray-400 ml-1 font-mono">{pg.url}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        );
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            onClick={() => setReviewChangesModal(null)}
+            onKeyDown={(e) => e.key === "Escape" && setReviewChangesModal(null)}
+          >
+            <div
+              className="relative w-full max-w-2xl max-h-[85vh] rounded-xl bg-white shadow-2xl flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200">
+                <p className="text-sm font-semibold text-gray-900">Review Changes to KP</p>
+                <button
+                  onClick={() => setReviewChangesModal(null)}
+                  className="rounded-full p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+                >✕</button>
+              </div>
+              <div className="overflow-y-auto flex-1 px-5 py-4 space-y-5">
+                <Section title="Newly added" items={newly} color="text-green-700" />
+                <Section title="De-scoped / removed" items={descoped} color="text-red-600" />
+                <Section title="Continuing" items={continuing} color="text-gray-500" />
+              </div>
+              <div className="px-5 py-3 border-t border-gray-200 flex justify-end">
+                <button
+                  onClick={() => setReviewChangesModal(null)}
+                  className="rounded bg-gray-100 px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-200"
+                >Close</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Link tree modal */}
       {linksModal && (

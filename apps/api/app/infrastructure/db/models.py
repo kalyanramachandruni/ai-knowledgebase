@@ -7,6 +7,36 @@ from sqlalchemy import ARRAY, BigInteger, Boolean, DateTime, Enum, ForeignKey, I
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
+from sqlalchemy.types import UserDefinedType
+
+
+class VECTOR(UserDefinedType):
+    """PostgreSQL pgvector column type for SQLAlchemy — no pgvector Python package needed."""
+    cache_ok = True
+
+    def __init__(self, dim: int = 1536) -> None:
+        self.dim = dim
+
+    def get_col_spec(self, **_kwargs: object) -> str:
+        return f"vector({self.dim})"
+
+    def bind_processor(self, dialect):  # noqa: ANN001
+        def process(value):
+            if value is None:
+                return None
+            if isinstance(value, (list, tuple)):
+                return "[" + ",".join(f"{float(x):.8g}" for x in value) + "]"
+            return value
+        return process
+
+    def result_processor(self, dialect, coltype):  # noqa: ANN001
+        def process(value):
+            if value is None:
+                return None
+            if isinstance(value, str):
+                return [float(x) for x in value.strip("[]").split(",")]
+            return value
+        return process
 
 # This module mirrors docs/db_schema.sql exactly. If you change one, change the other.
 
@@ -316,6 +346,7 @@ class KpCompileSession(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("app_user.id"), nullable=True)
+    brief_text: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     entries: Mapped[list["KpCompileSessionEntry"]] = relationship("KpCompileSessionEntry", back_populates="session", cascade="all, delete-orphan")
 
@@ -329,9 +360,34 @@ class KpCompileSessionEntry(Base):
     # page_id mirrors page_curation_session_entry.page_id — same polymorphic UUID, no FK constraint
     page_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     page_title: Mapped[str | None] = mapped_column(Text, nullable=True)
-    status: Mapped[str] = mapped_column(String, nullable=False)   # compiled | discarded | skipped
+    status: Mapped[str] = mapped_column(String, nullable=False)   # pending | running | compiled | discarded | skipped | failed | not_relevant
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     compiled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     session: Mapped["KpCompileSession"] = relationship("KpCompileSession", back_populates="entries")
+
+
+class WebPageEmbedding(Base):
+    """One chunk embedding per (page, chunk_index). MAX similarity across chunks = page score."""
+    __tablename__ = "web_page_embedding"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    page_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("web_page.id", ondelete="CASCADE"), nullable=False)
+    chunk_index: Mapped[int] = mapped_column(nullable=False, default=0)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(VECTOR(1024), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class KnowledgeProductEmbedding(Base):
+    """Stores the latest embedding vector for a KP's intent text."""
+    __tablename__ = "knowledge_product_embedding"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("knowledge_product.id", ondelete="CASCADE"), nullable=False, unique=True)
+    intent_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(VECTOR(1024), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

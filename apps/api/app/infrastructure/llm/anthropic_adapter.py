@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+
+import httpx
 from anthropic import AsyncAnthropic
 
 from app.domain.curation.ports import CurationResult, ExtractionSchema
-import json
 from app.infrastructure.llm.prompts import EXTRACTION_SYSTEM_PROMPT, MERGE_SYSTEM_PROMPT, MERGE_TOOL_DESCRIPTION, TOOL_DESCRIPTION, TOOL_NAME, _BRIEF_INSTRUCTION, _NO_BRIEF_INSTRUCTION, merge_schema
 
 
@@ -11,9 +13,12 @@ class AnthropicExtractionAdapter:
     """Implements app.domain.curation.ports.LLMCurationPort using Claude's
     tool-use feature to force structured output matching ExtractionSchema."""
 
-    def __init__(self, api_key: str, model: str, *, client: AsyncAnthropic | None = None) -> None:
+    EMBEDDING_MODEL = "voyage-3"
+
+    def __init__(self, api_key: str, model: str, *, client: AsyncAnthropic | None = None, voyage_api_key: str = "") -> None:
         self._model = model
         self._client = client or AsyncAnthropic(api_key=api_key)
+        self._voyage_api_key = voyage_api_key
 
     async def extract(self, raw_text: str, schema: ExtractionSchema, *, source_url: str | None = None) -> CurationResult:
         content = f"SOURCE_URL: {source_url}\n\n{raw_text}" if source_url else raw_text
@@ -90,3 +95,17 @@ class AnthropicExtractionAdapter:
             ),
             bool(data.get("relevant", True)),
         )
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not self._voyage_api_key:
+            raise ValueError("VOYAGE_API_KEY is not set — required for embeddings with the Anthropic provider")
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                "https://api.voyageai.com/v1/embeddings",
+                headers={"Authorization": f"Bearer {self._voyage_api_key}", "Content-Type": "application/json"},
+                json={"input": texts, "model": self.EMBEDDING_MODEL},
+                timeout=60.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return [item["embedding"] for item in sorted(data["data"], key=lambda x: x["index"])]
